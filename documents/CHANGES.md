@@ -269,6 +269,44 @@ unchanged; v1 modes behave as before.
     env, watchdog, memory) and v1's `--check --smoke` is run on real-model smokes.
 20. **Developer additions** (hidden from `--help`): `--dev-tiny` and `PILOT_V2_EXTRA_CONFIG=<yaml>` (merged last,
     recorded in the manifest, ignored by `--confirm`).
+21. **Batch-size auto-tune limits lowered** (`config/v2.yaml`, after the first GB10 smoke, 2026-11-19). The smoke
+    run was aborted by the memory watchdog while tuning Qwen3.5-4B (`MemAvailable` reached 16 GB): the GB10 is
+    shared and other processes hold about 25-45 GB, so a 100 GB torch cap does not fit, and the cap is only checked
+    after a candidate has run. Changes: `memory_cap_gb` 100 -> 60 (the amendment's "100 GB cap" is replaced by
+    60 GB), and 131072 removed from `tune_candidates_tokens` (the backward ladder, tokens / 4, now stops at 16k).
+    No hypothesis is involved: batch size is a harness setting (amendment, dev-run rules), clean and intervened
+    passes always share the same batches, and it is fixed at the smoke step, before dev and confirm. Forward
+    throughput on Qwen3-1.7B was the same at 65k and 131k tokens (~6.2k tok/s), and `max_batch_size: 512` already
+    caps real batches below 131k tokens.
+22. **Batch auto-tune memory guard** (`src/pilot/budget_v2.py`, 2026-11-19). Before each tuning candidate runs, its
+    peak is extrapolated linearly from the last measured candidate (x1.25) and the candidate is skipped when that
+    exceeds min(`memory_cap_gb`, memory torch holds + MemAvailable - watchdog threshold - 4 GB). The cap alone was
+    only checked after a candidate had run. Tests: `tests/test_v2_tune_guard.py`.
+23. **`test_decode_cache_consistency_under_s2[qwen3_5]` runs on CUDA when `fla` is importable** (2026-11-19). With
+    `fla` installed (the GB10), transformers uses its Triton kernels for Gated DeltaNet, which reject CPU tensors;
+    the test is unchanged otherwise and still runs on the CPU elsewhere.
+24. **Smoke check `decode_cache_consistency_S2` tolerates bf16 near ties** (`src/pilot/smoke_v2.py`, 2026-11-19).
+    On the first GB10 smoke, Qwen3-1.7B agreed on 31 of 32 tokens (Qwen3.5-4B 32/32; identity under S2 decoding
+    passed on both). Cached decoding and the uncached recomputation run different bf16 kernel shapes, so a
+    near-tied argmax can flip. A disagreeing token now counts as consistent when its recomputed logit is within
+    `DECODE_TIE_TOL = 0.5` of the top logit; the report records `near_ties` and `max_logit_gap`. An edit that does
+    not reach the cache still fails the check (wide or repeated disagreements). The fp32 unit test keeps exact
+    token agreement.
+25. **Backward batch lowered for the confirmatory run** (`runs/v2/tuning.json`, 2026-11-19). The first confirm run was
+    aborted by the memory watchdog in `prep:qwen3.5-4b` (refusal discovery forward+backward, MemAvailable 15.3 GB):
+    the smoke-tuned backward batch (7785 tokens, 42.8 GB peak measured alone) leaves too little room once prep's
+    accumulators for 5 layers, the other loaded model and other users' processes are added. `grad_batch_tokens`
+    set by hand to the next-smaller measured candidate: Qwen3.5-4B 7785 -> 3899 (27.3 GB, ~3% slower backward),
+    Qwen3-1.7B 15696 -> 7862 (16.4 GB, ~1% slower). Recorded in the file as `manual_override`. Batch size is a
+    harness setting: attribution gradients are per example and summed, so results do not depend on it beyond
+    floating-point order; no frozen file is touched. The confirm run resumes; finished stages are kept.
+26. **Confirm time budget raised to 18 h so B4 and B5 run** (`src/pilot/ablate_v2.py`, 2026-11-19). New operator
+    override `PILOT_V2_CONFIRM_HOURS=<h>` for the time guard's confirm budget (the frozen `config/v2.yaml` gives
+    12 h minus the dev run = 11.04 h). With that budget the guard would have skipped B4_refusal_s2_resample and
+    B5_tier2_40_60 after B3 (~9.1 h used, ~6 h still needed). The run was stopped during B3 and resumed with
+    `PILOT_V2_CONFIRM_HOURS=18`; finished chunks are kept. The guard only decides which preregistered blocks run, in
+    the preregistered priority order; it never changes how a block is computed, so B1-B3 results are unaffected and
+    B4/B5 are computed exactly as planned. The budget used is recorded as `budget_source` in `ablate/blocks.json`.
 
 ## Verification status
 
