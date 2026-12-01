@@ -368,6 +368,13 @@ unchanged; v1 modes behave as before.
 - **Cross-task control also ablates the task's own top-k attribution units** at the same k (rule `own_task`), the
   comparison S3 needs.
 - **The CPU smoke path** loads one model at a time (two fp32 models do not fit in 19 GB); on the GB10 both stay loaded.
+- **Extension check `mlp_explicit_identity`: real tokens only when filling the value table** (`src/pilot/extend_v3.py`,
+  2026-12-01). The first GB10 extension smoke failed it on all three models (max |dlogit| 0.5 gemma-2-2b, 0.25 Qwen,
+  0.75 gemma-2-9b). Cause: the check wrote every column of the left-padded batch, and pad columns clamp to position
+  0, so several writes hit the slot of the first real token; on CUDA the winner of duplicate-index writes is
+  undefined. `mlp_identity` and `mlp_hook_vs_manual` (no table) were exact (0.0), so the MLP hook itself is fine.
+  Check-only bug: the ablation engine never builds this table. (`smoke_v3.py` `identity_cached_activations` has the
+  same pattern and failed the same way on the first v3 smoke: 8.6 / 2.3.)
 
 ## Verification status
 
