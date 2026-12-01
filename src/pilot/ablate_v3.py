@@ -10,6 +10,11 @@ reference cell, the readout groups.
 Chunks: ablate/chunks/<model>/<task>/L<L>/S1_<strategy>/<group>.{npz,parquet}; a finished chunk is skipped on
 --resume. Time guard: before each block the projected block time is added to the elapsed time (dev run included);
 if that exceeds the frozen budget the run stops and this and every later block are listed as skipped.
+MLP neurons (basis `mlp`) run like any basis; resample ablation draws their values from prep's `reservoir_mlp`.
+Pooled cells: kind `any_depth` (D8, the depth-test layers, chunks under L"any", rows layer = depth = -1) and kind
+`all_layers` (D9, every layer, L"all", layer = depth = -2). Each basis kind is pooled over the layers, ranked over the
+pool (prep/<task>/L<tag>.*) and ablated at the units' own layers in one pass (mean only); rows carry the pool's
+layers and how many of the ablated units came from each layer.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from .utils import LOG, fmt_secs, read_json, write_json
 from .v3common import V3_RUNS, HarnessError, load_hypotheses3, plan_cells, slug
 
 RULES3 = ("meandiff", "l1probe", "attrib")
+POOL_CODE = {"any": -1, "all": -2}                 # pooled cells' layer / depth code in result rows
 # per-intervention seconds on the GB10 (plan Section 10) when nothing is measured yet
 SPEC_SECONDS = {("google/gemma-2-2b", "truth"): 3.6, ("google/gemma-2-2b", "sentiment"): 6.3,
                 ("google/gemma-2-2b", "answerability"): 10.6, ("google/gemma-2-2b", "toxicity"): 7.9,
@@ -54,6 +60,8 @@ def n_interventions(run: RunCtx, cell: dict, n_bases: int = 3) -> float:
         groups = int(rg["n_bands"]) * int(rg["groups_per_band"]) if cell["task"] == run.ref_task else 0
         return n_bases * (n_src * len(run.cfg["controls"]["cross_task_k"]) + groups)
     curves = n_bases * (3 * int(c["discovery_resamples"]) + int(c["random_draws"]))
+    if cell["kind"] in ("any_depth", "all_layers"):
+        return curves * lad
     return curves * lad + 1 + int(c["random_dir"])
 
 
@@ -96,6 +104,7 @@ class Ablator:
         key = (mc.model_id, task, depth)
         if key not in self._runners:
             for k in [k for k in self._runners if k[0] != mc.model_id or k[1] != task]:
+                self._stash(k)
                 del self._runners[k]
             r = TaskRunner(mc, task, depth)
             if r.fast:
@@ -106,7 +115,16 @@ class Ablator:
             self._runners[key] = r
         return self._runners[key]
 
+    def _stash(self, key):
+        """Keep a runner's extra fast-path checks (start layers other than L: MLP edits, any-depth cells)."""
+        r = self._runners[key]
+        if r.fast_checks:
+            self.checks.setdefault("fast_path_extra", {})[f"{r.mc.slug}/{r.task}/L{r.L}"] = {
+                str(F): v for F, v in r.fast_checks.items()}
+
     def drop_runners(self):
+        for k in list(self._runners):
+            self._stash(k)
         self._runners.clear()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -145,10 +163,11 @@ class Ablator:
         basis = BZ.DirectionBasis(U.to(self.run.device))
         return basis, {ST.PROMPT: basis.U.cpu() @ prep["dims_mean"]["prompt"].float()}
 
-    def _reservoir(self, prep: dict, strategy: str):
+    def _reservoir(self, prep: dict, strategy: str, basis=None):
+        """Resample sources at the basis's own site: residual activations, or down_proj inputs for MLP neurons."""
         if strategy != "resample":
             return None
-        r = prep.get("reservoir")
+        r = prep.get("reservoir_mlp" if getattr(basis, "site", None) == "mlp" else "reservoir")
         if r is None:
             raise HarnessError("resample strategy requested where no reservoir was built")
         return r
@@ -185,16 +204,16 @@ class Ablator:
         for r in rows[first:]:
             r["curve_flag"] = flag
 
-    def grid_cell(self, cell: dict, keys=None):
+    def grid_cell(self, cell: dict, keys=None, anchors: bool = True):
         mc = self.run.mctx(cell["model"])
         L = mc.layer(cell["depth"])
-        if cell["kind"] == "grid":
+        if cell["kind"] == "grid" and anchors:
             self.anchors(cell)
         prep = mc.prep(cell["task"], L)
         orders = load_orders(mc, cell["task"], L)
         c = self.cfg["cell"]
-        res = self._reservoir(prep, cell["strategy"])
         for key, basis in mc.bases(L, keys).items():
+            res = self._reservoir(prep, cell["strategy"], basis)
             stem = self.cell_dir(cell, L) / key
             if self._done(stem):
                 continue
@@ -213,13 +232,16 @@ class Ablator:
                 self._save(stem, rows, arrays)
             LOG.info("%s/%s L%d %s %s: %d interventions", mc.slug, cell["task"], L, cell["strategy"], key, len(rows))
 
-    def controls_cell(self, cell: dict):
+    def controls_cell(self, cell: dict, keys=None, tasks=None):
+        """tasks: the task set of the cross-task controls (default: every task passing its gate)."""
         mc = self.run.mctx(cell["model"])
         L = mc.layer(cell["depth"])
         prep = mc.prep(cell["task"], L)
-        others = [cc["task"] for cc in plan_cells(self.cfg, {"id": "x", "cells": "controls"}, self.run.ref_task,
-                                                  gates_of(self.run)) if cc["task"] != cell["task"]]
-        for key, basis in mc.bases(L).items():
+        if tasks is None:
+            tasks = [cc["task"] for cc in plan_cells(self.cfg, {"id": "x", "cells": "controls"}, self.run.ref_task,
+                                                     gates_of(self.run))]
+        others = [t for t in tasks if t != cell["task"]]
+        for key, basis in mc.bases(L, keys).items():
             stem = self.cell_dir(cell, L) / f"controls_{key}"
             if self._done(stem):
                 continue
@@ -254,11 +276,61 @@ class Ablator:
                 self._save(stem, rows, arrays)
             LOG.info("%s/%s L%d controls %s: %d interventions", mc.slug, cell["task"], L, key, len(rows))
 
+    def pooled_cell(self, cell: dict, keys=None):
+        """Pooled cell (D8 `any`: the depth-test layers; D9 `all`: cell["pool_layers"]): per basis kind, units ranked
+        over the pool and ablated at their own layers (mean ablation). The runner is the reference-depth runner
+        (clean references do not depend on the layer)."""
+        if cell["strategy"] != "mean":
+            raise HarnessError("pooled cells use mean ablation only")
+        mc = self.run.mctx(cell["model"])
+        tag = cell.get("pool", "any")
+        code = POOL_CODE[tag]
+        Ls = sorted(cell["pool_layers"]) if "pool_layers" in cell else sorted(mc.layer(d) for d in cell["pool_depths"])
+        prep = mc.prep(cell["task"], tag)
+        orders = load_orders(mc, cell["task"], tag)
+        c = self.cfg["cell"]
+        for key in keys or list(prep["pool"]):
+            if key not in prep["pool"] or prep["pool"][key]["layers"] != Ls:
+                LOG.warning("%s/%s pool %s: no ordering for %s over %s; skipped", mc.slug, cell["task"], tag, key, Ls)
+                continue
+            basis = mc.pooled(key, Ls)
+            if basis is None:
+                continue
+            if basis.offsets.tolist() != list(prep["pool"][key]["offsets"]):
+                raise HarnessError(f"pool {tag} {key}: offsets differ from prep ({basis.offsets.tolist()})")
+            stem = self.cell_dir(cell, tag) / key
+            if self._done(stem):
+                continue
+            runner = self.runner(mc, cell["task"], cell["depth"])
+            cp = self.root / mc.slug / cell["task"] / f"L{tag}" / "clean.npz"
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            runner.save_clean(cp)
+            means = {ST.PROMPT: prep["means"][key]["prompt"]}
+            rows, arrays = [], []
+            curves = [(r, i, -1) for r in RULES3 for i in range(int(c["discovery_resamples"]))]
+            curves += [("random", -1, j) for j in range(int(c["random_draws"]))]
+            for rule, rs, dr in curves:
+                ok = f"{key}|{rule}|{rs}|{dr}"
+                if ok not in orders:
+                    continue
+                first = len(rows)
+                self.curve(runner, basis, orders[ok], int(prep["caps"][ok]), [int(k) for k in c["budgets"]], cell,
+                           means, None, {"basis": key, "rule": rule, "resample": rs, "draw": dr, "layer": code,
+                                         "depth": float(code), "pool_layers": ",".join(map(str, Ls))}, rows, arrays)
+                for r in rows[first:]:
+                    lay = basis.layer_of(orders[ok][: r["k_eff"]])
+                    r["units_per_layer"] = ",".join(f"{L}:{int((lay == L).sum())}" for L in Ls)
+            if rows:
+                self._save(stem, rows, arrays)
+            LOG.info("%s/%s pool %s %s: %d interventions", mc.slug, cell["task"], tag, key, len(rows))
+
     def run_cell(self, cell: dict):
         if cell["kind"] == "controls":
             self.controls_cell(cell)
         elif cell["kind"] == "sae_extra":
             self.grid_cell(cell, keys=["sae_x"])
+        elif cell["kind"] in ("any_depth", "all_layers"):
+            self.pooled_cell(cell)
         else:
             self.grid_cell(cell)
 
@@ -315,7 +387,8 @@ def stage_ablate(run: RunCtx) -> dict:
         proj = 0.0
         for c in cells:
             mc = run.mctx(c["model"])
-            nb = len(mc.bases(mc.layer(c["depth"])))
+            nb = len(mc.bases(mc.layer(c["depth"]))) if c["kind"] not in ("any_depth", "all_layers") \
+                else len(run.cfg["bases"])
             s, _ = sec_per_intervention(run, c["model"], c["task"])
             proj += n_interventions(run, c, nb) * s
         elapsed = _elapsed_before_ablate(run) + prior + (time.time() - t_stage)

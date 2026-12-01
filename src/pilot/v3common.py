@@ -141,6 +141,9 @@ def plan_cells(cfg: dict, block: dict, ref_task: str, gates: dict) -> list[dict]
         return [cell(M, ref_task, D, kind="sae_extra", test="D6")]
     if kind == "resample":
         return [cell(M, ref_task, D, strategy="resample", test="S2")]
+    if kind == "any_depth":                   # units from any depth-test layer (not in the frozen block list)
+        ds = depths_for(cfg, M)
+        return [cell(M, ref_task, D, kind="any_depth", test="D8", pool_depths=ds)] if len(ds) > 1 else []
     if kind == "controls":
         return [cell(M, t, D, kind="controls", test="S1 S3") for t in tasks_in(cfg) if task_ok(cfg, gates, M, t)]
     if kind == "dev":

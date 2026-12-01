@@ -21,18 +21,22 @@
 # v3 (documents/pilot-v3-plan.md); runs land in runs/v3/<phase>/<run_id>/; needs HF_TOKEN in the environment (Gemma):
 #   bash run_pilot.sh --v3 --prefetch | --smoke | --dev | --render-prereg | --freeze | --confirm [--deviation "<reason>"]
 #   (one-command pipeline: bash run_v3.sh)
+#   bash run_pilot.sh --v3 --extend --base RUN_DIR [--resume]   post-freeze extension on a finished v3 run
+#   (one-command extension: bash run_v3_extend.sh)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-CHECK=0; SMOKE=0; RESUME=0; FORCE=0; DEV=0; OUT=""
+CHECK=0; SMOKE=0; RESUME=0; FORCE=0; DEV=0; OUT=""; BASE=""
 V2=0; V3=0; V2MODE=""; DEVIATION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --v2) V2=1 ;;
     --v3) V3=1 ;;
-    --prefetch|--dev|--freeze|--confirm|--render-prereg) V2MODE="${1#--}" ;;
+    --prefetch|--dev|--freeze|--confirm|--render-prereg|--extend) V2MODE="${1#--}" ;;
+    --base) BASE="${2:?--base needs a run directory}"; shift ;;
+    --base=*) BASE="${1#--base=}" ;;
     --deviation) DEVIATION="${2:?--deviation needs a reason}"; shift ;;
     --deviation=*) DEVIATION="${1#--deviation=}" ;;
     --check) CHECK=1 ;;
@@ -56,6 +60,7 @@ if [[ $V2 -eq 1 || $V3 -eq 1 ]]; then
   [[ -n "$V2MODE" ]] || { echo "--v2 / --v3 need one of --prefetch --smoke --dev --render-prereg --freeze --confirm"; exit 2; }
   [[ $CHECK -eq 0 ]] || { echo "--check is a v1 mode; do not combine it with --v2"; exit 2; }
   [[ -z "$DEVIATION" || "$V2MODE" == "confirm" ]] || { echo "--deviation applies to --v2 --confirm only"; exit 2; }
+  [[ "$V2MODE" != "extend" || ( $V3 -eq 1 && -n "$BASE" ) ]] || { echo "--extend needs --v3 and --base RUN_DIR"; exit 2; }
 elif [[ -n "$V2MODE" || -n "$DEVIATION" ]]; then
   echo "--$V2MODE / --deviation are v2 / v3 modes: add --v2 or --v3"; exit 2
 fi
@@ -177,7 +182,8 @@ if [[ $V3 -eq 1 ]]; then
   [[ -n "$OUT" ]] && VARGS+=(--out "$OUT")
   [[ $DEV -eq 1 ]] && VARGS+=(--dev-tiny)
   [[ -n "$DEVIATION" ]] && VARGS+=(--deviation "$DEVIATION")
-  if [[ $DEV -eq 0 && "$V2MODE" =~ ^(prefetch|smoke|dev|confirm)$ && -z "${HF_TOKEN:-}" ]]; then
+  [[ -n "$BASE" ]] && VARGS+=(--base "$BASE")
+  if [[ $DEV -eq 0 && "$V2MODE" =~ ^(prefetch|smoke|dev|confirm|extend)$ && -z "${HF_TOKEN:-}" ]]; then
     log "ERROR: HF_TOKEN is not set. google/gemma-2-2b is gated: accept its license on huggingface.co, then"
     log "       export HF_TOKEN=hf_... (the token is read from the environment only and never stored)."
     exit 3

@@ -1,0 +1,49 @@
+# Post-freeze extension of pilot v3 (documents/pilot-v3-extension.md). NOT part of the frozen preregistration.
+# `bash run_v3_extend.sh` builds on a finished v3 run (the "base") and never edits it. This file is merged over the
+# base run's own config (manifest.json), so data, batching, budgets and thresholds stay the base run's.
+
+extension:
+  new_basis: mlp                           # MLP neurons: the inputs of each decoder layer's down_proj
+  bases_all: [sae, pca, dims, mlp]
+  # Tasks run WITHOUT the entry check (clean AUROC >= 0.85). The confirmatory run excluded them on Gemma
+  # (answerability 0.72, toxicity 0.76); here they enter D3 as they are, every basis, at the reference depth.
+  # They are always computed in the extension run (base-run chunks for them, e.g. in a smoke base, are ignored).
+  ungated_tasks: [toxicity, answerability]
+  # Models the base run did not have (D4 with three models). Each goes through the frozen v3 per-model steps
+  # (entry check, sink thresholds, SAE quality check, selection) and gets the D4 cell: truth, 50% depth, all bases.
+  new_models: [google/gemma-2-9b]
+  any_depth: {bases: [sae, pca, dims, mlp]}   # D8: units from any depth-test layer, ranked over the pool
+  all_layers: {bases: [pca, dims, mlp]}       # D9: units from any layer of the model (Gemma: all 26), same rules
+  # Blocks in run order. cells: the v3 cell kinds (v3common.plan_cells) plus `ungated_tasks` and `all_layers`;
+  # keys: bases to run (default all four); anchors: also run the massmean / random-direction anchors (new cells only).
+  blocks:
+    - {id: X1_mlp_reference, cells: reference, keys: [mlp]}            # D1, D2 with MLP
+    - {id: X2_any_depth, cells: any_depth}                            # D8
+    - {id: X3_all_layers, cells: all_layers}                          # D9
+    - {id: X4_new_models, cells: new_models, keys: [sae, pca, dims, mlp, sae_x], anchors: true}   # D4 with Gemma-2-9B
+      # sae_x: its second SAE width (16k), for a width-matched size comparison with Gemma 2B's 16k (D6) and D6 on 9B
+    - {id: X5_ungated_tasks, cells: ungated_tasks, anchors: true}     # D3 with toxicity and answerability
+    - {id: X6_mlp_task, cells: task, keys: [mlp]}                     # D3 with MLP
+    - {id: X7_mlp_depth, cells: depth, keys: [mlp]}                   # D5 with MLP
+    - {id: X8_mlp_model, cells: model, keys: [mlp]}                   # D4 with MLP (Qwen)
+    - {id: X9_mlp_resample, cells: resample, keys: [mlp]}             # D7 with MLP
+    - {id: X10_mlp_controls, cells: controls, keys: [mlp]}            # supporting checks S1, S3 with MLP
+  checks:                                  # machinery checks before any new result (stop on failure)
+    identity_units: 1024                   # MLP neurons rewritten to their own value (must change nothing)
+    explicit_units: 256                    # ... to values captured in a separate pass
+    manual_units: 20                       # hook path vs an independent down_proj pre-hook
+    grad_rel_tol: 0.02                     # gradient capture vs GradCapture / chain rule (relative, bf16)
+    clean_score_tol: 0.05                  # extension clean scores vs the base run's clean.npz
+
+overrides:                                 # deep-merged over the base config
+  bases: [sae, pca, dims, mlp]             # a new model's selection pass covers MLP neurons too
+  models:
+    google/gemma-2-9b:                     # gated like gemma-2-2b: accept its license on huggingface.co
+      attn_implementation: eager           # soft-capped attention, as for gemma-2-2b
+      depths: [0.5]                        # layer 21 of 42; D4 runs the reference task at 50% only
+      sae: {format: gemmascope, repo: google/gemma-scope-9b-pt-res, width: 131k, extra_width: 16k, l0_target: 100,
+            trained_on: google/gemma-2-9b}
+      # Gemma Scope 9B has widths 16k and 131k (no 65k). 131k is the main file; 16k is the fallback and also runs as a
+      # second basis (sae_x), like Gemma 2B's 16k in D6.
+  # The input scaling of a new model's SAEs is measured (both options, higher FVE kept), as the v3 smoke test did.
+  sae_input_norm_measure: [google/gemma-2-9b]

@@ -4,12 +4,18 @@ every basis is ablated through the same formula x' = x + sum_{i in S} (v_i - r_i
   sae   r = SAE encoder activation (JumpReLU)     w = decoder row, raw scale
   pca   r = u_i . (x - mu)                         w = u_i (orthonormal)
   dims  r = x_i                                    w = e_i
-  mlp   r = input to down_proj at layer L          w = column i of down_proj   (different site)
+  mlp   r = input to down_proj at layer L          w = column i of down_proj   (v1: edited at resid_post)
+  neuron (key "mlp", v3) r = input i to down_proj   w = e_i in neuron space     (edited at the down_proj input)
   dir   r = u_j . x                                w = u_j                     (anchors)
+
+`site` says which activation a basis reads and edits: "resid_post" (output of decoder layer L) or "mlp" (the input
+to layer L's down_proj, i.e. act(gate_proj(x)) * up_proj(x), one value per MLP neuron). A PooledBasis joins
+single-layer bases of several layers under one global unit index (the "any depth" cell).
 """
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 
@@ -124,6 +130,54 @@ class MLPBasis(Basis):
 
     def to(self, device):
         self.W = self.W.to(device)
+        return self
+
+
+class NeuronBasis(DimsBasis):
+    """MLP neurons of decoder layer L (v3). The unit is one input of down_proj (act(gate) * up); it is read and
+    edited there, before down_proj and before Gemma 2's post-feedforward norm, so ablating it is exactly
+    "this neuron outputs v_i instead of its own value". Same formula as every basis, in neuron space (w_i = e_i)."""
+    key = "mlp"
+    site = "mlp"
+
+
+class PooledBasis(Basis):
+    """Units of one basis kind at several layers under one global index (layer order, then the layer's own order).
+    Global unit g belongs to part j with offsets[j] <= g < offsets[j + 1]; its local index is g - offsets[j]."""
+
+    def __init__(self, key: str, parts: list[tuple[int, Basis]]):
+        self.key = key
+        self.parts = list(parts)
+        self.layers = [L for L, _ in self.parts]
+        self.offsets = np.concatenate([[0], np.cumsum([b.n_units for _, b in self.parts])]).astype(np.int64)
+        self.n_units = int(self.offsets[-1])
+        self.site = "pooled"
+        self.d = None
+
+    def layer_of(self, units) -> np.ndarray:
+        j = np.searchsorted(self.offsets, np.asarray(units, dtype=np.int64), side="right") - 1
+        return np.asarray(self.layers)[j]
+
+    def split(self, units) -> list[tuple[int, Basis, np.ndarray, np.ndarray]]:
+        """[(layer, basis, local unit indices, positions in `units`)] for every part that has units."""
+        u = np.asarray(units, dtype=np.int64)
+        j = np.searchsorted(self.offsets, u, side="right") - 1
+        out = []
+        for p, (L, b) in enumerate(self.parts):
+            sel = np.flatnonzero(j == p)
+            if len(sel):
+                out.append((L, b, u[sel] - self.offsets[p], sel))
+        return out
+
+    def read(self, x, m=None):
+        raise NotImplementedError("a pooled basis has no single activation; use split()")
+
+    def directions(self, idx):
+        raise NotImplementedError("a pooled basis has no single activation; use split()")
+
+    def to(self, device):
+        for _, b in self.parts:
+            b.to(device)
         return self
 
 

@@ -6,6 +6,8 @@ architectures with the real tokenizers, plus SAEs in both release layouts. No ga
                              Gemma Scope layout (layer_L/width_65k|16k/average_l0_X/params.npz, several L0 per width).
 - Qwen/Qwen3-1.7B-Base    -> tiny Qwen3 (8 layers, d=64); SAEs in the Qwen-Scope layout (main/ and fallback/ with
                              layer{L}.sae.pt + config.json).
+- google/gemma-2-9b       -> tiny Gemma 2 (12 layers, d=64, MLP width 192; post-freeze extension, D4) with Gemma Scope
+                             files of the 9B release's widths (131k, 16k). Only models in the config get overrides.
 Each tiny SAE spans the top principal directions of its own layer (decoder rows [P; -P] plus dead latents, encoder
 biases centring the input), so it reconstructs its layer well and exercises the SAE basis end to end. Model ids stay
 logical; only weights and SAE locations change. Gates cannot pass on random weights and are not enforced in smoke.
@@ -23,6 +25,8 @@ D, N_LIVE = 64, 48
 SPECS = {
     "google/gemma-2-2b": {"dir": TINY / "gemma2", "tok": ["google/gemma-2-2b", "unsloth/gemma-2-2b-it"], "arch": "gemma2"},
     "Qwen/Qwen3-1.7B-Base": {"dir": TINY / "qwen3base", "tok": ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-1.7B"], "arch": "qwen3"},
+    "google/gemma-2-9b": {"dir": TINY / "gemma2_9b", "tok": ["google/gemma-2-9b", "unsloth/gemma-2-2b-it"], "arch": "gemma2",
+                          "layers": 12, "ffn": 192, "widths": {"131k": (256, [50, 100, 140]), "16k": (128, [60, 95])}},
 }
 GS_WIDTHS = {"65k": (256, [40, 90, 130]), "16k": (128, [60, 95])}
 QS_REPOS = {"main": 48, "fallback": 24}
@@ -31,6 +35,8 @@ QS_REPOS = {"main": 48, "fallback": 24}
 def dev_tiny_overrides(cfg: dict) -> dict:
     out = {"models": {}}
     for mid, s in SPECS.items():
+        if mid not in (cfg.get("models") or {}):
+            continue
         sae = {"local_dir": str(s["dir"] / "sae")}
         if s["arch"] == "qwen3":
             sae.update(local_repo="main", local_fallback_repo="fallback")
@@ -56,7 +62,8 @@ def _build_model(spec: dict):
     if spec["arch"] == "gemma2":
         from transformers import Gemma2Config, Gemma2ForCausalLM
 
-        cfg = Gemma2Config(vocab_size=len(tok), hidden_size=D, intermediate_size=128, num_hidden_layers=8,
+        cfg = Gemma2Config(vocab_size=len(tok), hidden_size=D, intermediate_size=spec.get("ffn", 128),
+                           num_hidden_layers=spec.get("layers", 8),
                            num_attention_heads=4, num_key_value_heads=2, head_dim=16, query_pre_attn_scalar=16,
                            sliding_window=4096, max_position_embeddings=8192, attn_logit_softcapping=50.0,
                            final_logit_softcapping=30.0, pad_token_id=tok.pad_token_id, bos_token_id=tok.bos_token_id,
@@ -119,7 +126,7 @@ def ensure_tiny_models() -> dict:
         acts = _layer_acts(model, tok)
         for L, X in acts.items():
             if s["arch"] == "gemma2":
-                for w, (n, l0s) in GS_WIDTHS.items():
+                for w, (n, l0s) in s.get("widths", GS_WIDTHS).items():
                     rows, b_enc, mu = _pca_rows(X, n, 100 + L)
                     thr = torch.cat([torch.full((2 * N_LIVE,), 1e-6), torch.ones(n - 2 * N_LIVE)])
                     for l0 in l0s:
