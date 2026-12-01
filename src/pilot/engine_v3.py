@@ -12,6 +12,10 @@ Token roles     query tokens (everything after the prefix) are the prompt role a
 Damage pass     one forward over the eval queries, logits at the last token (fast path: layers L+1.. only).
 Cost pass       generic prompt + its clean 8-token continuation, KL(clean || ablated) over the next position and the
                 8 continuation positions (as v2).
+Sites           residual bases edit the output of layer L; MLP neurons (basis `mlp`) edit layer L's down_proj input;
+                a PooledBasis (any-depth cell) edits every layer its units come from in one pass. The fast path then
+                starts at the lowest layer the edit needs (L for a residual edit, L - 1 for an MLP edit), with one
+                cached hidden state per start layer, each checked against the full forward before use.
 """
 
 from __future__ import annotations
@@ -158,6 +162,10 @@ class MCtx:
     def d_model(self) -> int:
         return int(M.text_config(self.model).hidden_size)
 
+    @property
+    def d_mlp(self) -> int:
+        return int(M.text_config(self.model).intermediate_size)
+
     def depths(self) -> list[float]:
         return depths_for(self.cfg, self.model_id)
 
@@ -179,6 +187,18 @@ class MCtx:
 
     def sink_thr(self, L: int) -> float:
         return float(read_json(self.dir / "prep" / "norms.json")[str(L)]["sink_threshold"])
+
+    def sink_thr_site(self, L: int, site: str) -> float:
+        """Sink threshold for an edit at layer L: the residual site uses layer L's output; the MLP site uses the
+        residual stream entering layer L (layer L - 1's output; no threshold before layer 0)."""
+        if site != "mlp":
+            return self.sink_thr(L)
+        if L == 0:
+            return float("inf")
+        norms = read_json(self.dir / "prep" / "norms.json")
+        if str(L - 1) not in norms:
+            raise HarnessError(f"{self.model_id}: no sink threshold for layer {L - 1} (needed by MLP neurons of L{L})")
+        return float(norms[str(L - 1)]["sink_threshold"])
 
     def sae(self, L: int, which: str = "main"):
         """The SAE used at layer L: which = "main" (the `sae` basis: the included file, which may be the fallback)
@@ -218,7 +238,19 @@ class MCtx:
                 out[k] = BZ.PCABasis(p["mu"], p["U"], p["evals"]).to(self.run.device)
             elif k == "dims":
                 out[k] = BZ.DimsBasis(self.d_model, self.run.device)
+            elif k == "mlp":
+                out[k] = BZ.NeuronBasis(self.d_mlp, self.run.device)
         return out
+
+    def pooled(self, key: str, Ls: list[int]) -> "BZ.PooledBasis | None":
+        """One basis kind at several layers under one index (any-depth cell); None if a layer lacks it."""
+        parts = []
+        for L in sorted(Ls):
+            b = self.bases(L, [key]).get(key)
+            if b is None:
+                return None
+            parts.append((L, b))
+        return BZ.PooledBasis(key, parts)
 
     def batches(self, token_lists, kind: str = "fwd"):
         """Length-sorted, left-padded batches. Every token budget is scaled by the run's batch factor (1 unless other
@@ -316,7 +348,7 @@ def score_fn(mc: MCtx, task: str, df: pd.DataFrame):
 
 def forward_query(mc: MCtx, pkv: PrefixKV | None, b, keep: int = 1, hook=None, L: int | None = None):
     """Logits for a query batch with the cached prefix (pkv) or a full-prompt batch (pkv None)."""
-    handle = ST.attach(mc.layers, L, hook) if hook is not None else None
+    handle = ST.attach_any(mc.layers, L, hook) if hook is not None else None
     try:
         kw = pkv.inputs(b) if pkv is not None else {"input_ids": b.input_ids, "attention_mask": b.attention_mask,
                                                      "position_ids": b.position_ids, "use_cache": False}
@@ -372,6 +404,8 @@ class TaskRunner:
         self.fast = False
         self.seconds = 0.0
         self._tables = {}
+        self._fast_state = {}                  # start layer F -> fast path usable (cached layer-F output, checked)
+        self.fast_checks = {}                  # F -> equivalence check record (extra start layers)
         if self.cfg.get("fast_path", True):
             self._prepare_fast()
         self.clean = self._clean_refs()
@@ -385,32 +419,54 @@ class TaskRunner:
 
     # ---------------------------------------------------------------- fast path
     @torch.inference_mode()
-    def _prepare_fast(self):
-        cap = M.Capture(self.mc.layers, self.L, None)
+    def _prepare_fast(self, F: int | None = None):
+        """Cache the output of layer F (default L) for every eval and cost batch."""
+        F = self.L if F is None else int(F)
+        cap = M.Capture(self.mc.layers, F, None)
         try:
             for b in self.eval_b:
                 forward_query(self.mc, self.pkv, b)
-                b.cache["h"] = cap.h.clone()
+                b.cache[("h", F)] = cap.h.clone()
             for b in self.cost_b:
                 forward_query(self.mc, None, b, keep=1)
-                b.cache["h"] = cap.h.clone()
+                b.cache[("h", F)] = cap.h.clone()
         finally:
             cap.remove()
-        self.fast = True
+        self._fast_state[F] = True
+        if F == self.L:
+            self.fast = True
 
     def drop_fast(self, why: str):
         LOG.warning("fast path disabled for %s/%s L%d: %s", self.mc.model_id, self.task, self.L, why)
         for b in self.eval_b + self.cost_b:
             b.cache.clear()
         self.fast = False
+        self._fast_state.clear()
+
+    def _fast_for(self, F: int) -> bool:
+        """Whether a pass starting at layer F may use the fast path; an extra start layer is cached and checked
+        against the full forward on first use (a failed check only disables the fast path for that F)."""
+        if not self.fast or F < 0:
+            return False
+        if F not in self._fast_state:
+            self._prepare_fast(F)
+            rec = self._equivalence(F, float(self.cfg["fast_path_tol"]))
+            self.fast_checks[F] = rec
+            if not rec["enabled"]:
+                for b in self.eval_b + self.cost_b:
+                    b.cache.pop(("h", F), None)
+                self._fast_state[F] = False
+        return self._fast_state[F]
 
     @torch.inference_mode()
-    def _forward(self, b, hook, keep: int, prefix: bool, fast: bool | None = None):
-        fast = self.fast if fast is None else fast
-        split = M.LayerSplit(self.mc.model, self.L) if fast else None
+    def _forward(self, b, hook, keep: int, prefix: bool, fast: bool | None = None, F: int | None = None):
+        if F is None:
+            F = int(getattr(hook, "start_layer", self.L)) if hook is not None else self.L
+        fast = self._fast_for(F) if fast is None else fast
+        split = M.LayerSplit(self.mc.model, F) if fast else None
         if split is not None:
             split.__enter__()
-            split.inject.value = b.cache["h"]
+            split.inject.value = b.cache[("h", F)]
         try:
             t0 = time.time()
             out = forward_query(self.mc, self.pkv if prefix else None, b, keep, hook, self.L).float()
@@ -422,17 +478,22 @@ class TaskRunner:
             if split is not None:
                 split.__exit__(None, None, None)
 
-    def fast_path_check(self, tol: float) -> dict:
+    def _equivalence(self, F: int, tol: float) -> dict:
         d = 0.0
         for b in self.eval_b[:2]:
-            d = max(d, float((self._forward(b, None, 1, True, fast=True)
-                              - self._forward(b, None, 1, True, fast=False)).abs().max()))
+            d = max(d, float((self._forward(b, None, 1, True, fast=True, F=F)
+                              - self._forward(b, None, 1, True, fast=False, F=F)).abs().max()))
         for b in self.cost_b[:1]:
-            d = max(d, float((self._forward(b, None, self.n_cont + 1, False, fast=True)
-                              - self._forward(b, None, self.n_cont + 1, False, fast=False)).abs().max()))
+            d = max(d, float((self._forward(b, None, self.n_cont + 1, False, fast=True, F=F)
+                              - self._forward(b, None, self.n_cont + 1, False, fast=False, F=F)).abs().max()))
         ok = d < tol
-        LOG.info("fast-path equivalence %s/%s L%d: max |dlogit| = %.2e (tol %.0e) -> %s", self.mc.slug, self.task,
-                 self.L, d, tol, "enabled" if ok else "DISABLED")
+        LOG.info("fast-path equivalence %s/%s start L%d: max |dlogit| = %.2e (tol %.0e) -> %s", self.mc.slug,
+                 self.task, F, d, tol, "enabled" if ok else "DISABLED")
+        return {"start_layer": F, "max_abs_logit_diff": d, "tol": tol, "enabled": ok}
+
+    def fast_path_check(self, tol: float) -> dict:
+        rec = self._equivalence(self.L, tol)
+        d, ok = rec["max_abs_logit_diff"], rec["enabled"]
         if not ok:
             self.drop_fast(f"max |dlogit| {d:.2e} >= {tol}")
             self.clean = self._clean_refs()
@@ -494,29 +555,55 @@ class TaskRunner:
     # ---------------------------------------------------------------- one intervention
     def run(self, basis, units: np.ndarray, strategy: str, means: dict, reservoir: torch.Tensor | None = None,
             identity: bool = False, values=None) -> dict:
+        """Ablate `units` of `basis` on every query token (S1) and measure damage and cost. A residual basis edits the
+        output of layer L, the MLP-neuron basis edits layer L's down_proj input, and a PooledBasis edits every layer
+        its units come from, in one pass (means indexed by global unit; resample needs single-layer units). For the
+        MLP basis, `reservoir` holds down_proj inputs (prep's `reservoir_mlp`)."""
         dev = self.mc.run.device
-        idx = torch.as_tensor(np.asarray(units), dtype=torch.long, device=dev)
-        W = basis.directions(idx).float()
-        reader = basis.reader(idx)
-        src = None
-        if strategy == "resample" and not identity:
-            if reservoir is None:
-                raise HarnessError("resample strategy requested where no reservoir was built")
-            with torch.inference_mode():
-                src = torch.cat([reader(reservoir[i:i + 4096].to(dev).float()) for i in range(0, reservoir.shape[0], 4096)])
+        units = np.asarray(units)
+        if isinstance(basis, BZ.PooledBasis):
+            parts = basis.split(units)
+        else:
+            parts = [(self.L, basis, units, np.arange(len(units)))]
+        if len(parts) > 1 and (values is not None or (strategy == "resample" and not identity)):
+            raise HarnessError("explicit values and resample ablation need units from a single layer")
+        g_idx = torch.as_tensor(units, dtype=torch.long)
+        built = []
+        for L, b, loc, sel in parts:
+            idx = torch.as_tensor(np.asarray(loc), dtype=torch.long, device=dev)
+            W = b.directions(idx).float()
+            reader = b.reader(idx)
+            src = None
+            if strategy == "resample" and not identity:
+                if reservoir is None:
+                    raise HarnessError("resample strategy requested where no reservoir was built")
+                with torch.inference_mode():
+                    src = torch.cat([reader(reservoir[i:i + 4096].to(dev).float())
+                                     for i in range(0, reservoir.shape[0], 4096)])
+            site = getattr(b, "site", "resid_post")
+            thr = self.sink_thr if (site != "mlp" and L == self.L) else self.mc.sink_thr_site(L, site)
+            built.append((L, site, W, reader, src, thr, g_idx[torch.as_tensor(sel, dtype=torch.long)]))
 
         def maker(which):
-            if values is not None:
-                vals = values
-            elif identity:
-                vals = ST.IdentityValues()
-            elif strategy == "mean":
-                vals = ST.MeanValues(means[ST.PROMPT][idx.cpu()])
-            elif strategy == "resample":
-                vals = ST.ResampleValues(src, self.table(which, src.shape[0]))
-            else:
-                raise ValueError(strategy)
-            return ST.SiteHook(W, reader, self.sink_thr, "S1", vals)
+            hooks = []
+            for L, site, W, reader, src, thr, gi in built:
+                if values is not None:
+                    vals = values
+                elif identity:
+                    vals = ST.IdentityValues()
+                elif strategy == "mean":
+                    vals = ST.MeanValues(means[ST.PROMPT][gi])
+                elif strategy == "resample":
+                    vals = ST.ResampleValues(src, self.table(which, src.shape[0]))
+                else:
+                    raise ValueError(strategy)
+                if site == "mlp":
+                    hooks.append((L, ST.MLPSiteHook(W, reader, thr, "S1", vals, L)))
+                else:
+                    hooks.append((L, ST.SiteHook(W, reader, thr, "S1", vals)))
+            if len(hooks) == 1 and (hooks[0][0] == self.L or hasattr(hooks[0][1], "attach")):
+                return hooks[0][1]                 # one residual edit at layer L (as before) or one MLP edit
+            return ST.HookGroup(hooks)
 
         t0 = time.time()
         out = {}

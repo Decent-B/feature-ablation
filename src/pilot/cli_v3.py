@@ -7,6 +7,7 @@
   --render-prereg             regenerate prereg/v3/PREREGISTRATION.md from prereg/v3/hypotheses.yaml
   --freeze                    hash + commit + tag the preregistration (refuses on uncommitted changes)
   --confirm [--deviation R]   confirmatory run (refuses without a valid freeze)
+  --extend --base RUN         post-freeze extension on a finished v3 run (extend_v3; not preregistered)
   --resume / --out DIR        continue a run; --dev-tiny swaps in tiny random models (plumbing test)
 Runs land in runs/v3/<phase>/<run_id>/. Stages write DONE markers; --resume skips finished stages.
 A time-budget override (PILOT_V3_CONFIRM_HOURS) is a deviation: --confirm refuses it without --deviation.
@@ -32,11 +33,12 @@ EXIT_ABORT_MEMORY, EXIT_HARNESS, EXIT_REFUSED, EXIT_ACCESS = 4, 5, 2, 3
 def parse(argv=None):
     p = argparse.ArgumentParser(prog="pilot.cli_v3")
     g = p.add_mutually_exclusive_group(required=True)
-    for m in ("prefetch", "smoke", "dev", "freeze", "confirm", "render-prereg", "verify-smoke"):
+    for m in ("prefetch", "smoke", "dev", "freeze", "confirm", "render-prereg", "verify-smoke", "extend"):
         g.add_argument(f"--{m}", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--out", type=str, default=None)
     p.add_argument("--deviation", type=str, default=None)
+    p.add_argument("--base", type=str, default=None, help="--extend: the finished v3 run to build on")
     p.add_argument("--dev-tiny", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--enforce-only", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
@@ -298,6 +300,12 @@ def main(argv=None) -> int:
 
             ensure_tiny_models()
         return prefetch(load_v3_config("prefetch", dev_tiny=args.dev_tiny), args.dev_tiny)
+    if args.extend:
+        if not args.base:
+            raise SystemExit("--extend needs --base RUN_DIR")
+        from .extend_v3 import run_extend
+
+        return run_extend(args.base, args.out, args.resume, args.dev_tiny)
     if args.verify_smoke:
         from .smoke_v3 import verify
 

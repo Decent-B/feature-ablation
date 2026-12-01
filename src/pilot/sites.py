@@ -111,8 +111,9 @@ class SiteHook:
         return (b["rel_sum"] / b["rel_cnt"].clamp_min(1)).cpu().numpy()
 
     # core ---------------------------------------------------------------------
-    def _apply(self, h, h2, mask, role, ex_rows, pos):
-        norms = torch.linalg.vector_norm(h.float(), dim=-1)
+    def _apply(self, h, h2, mask, role, ex_rows, pos, norms=None):
+        """norms: per-token norms used by the sink rule (default: the norm of h itself, the residual site)."""
+        norms = torch.linalg.vector_norm(h.float(), dim=-1) if norms is None else norms
         sink = mask & (norms > self.sink_thr)
         mask = mask & ~sink
         self.n_sink[role] += int(sink.sum())
@@ -158,6 +159,92 @@ class SiteHook:
 
 def attach(layers: nn.ModuleList, L: int, hook: SiteHook):
     return layers[L].register_forward_hook(hook)
+
+
+# ----------------------------------------------------------------------------- MLP-neuron site, several sites
+
+def layer_input(args, kwargs):
+    """The residual stream entering a decoder layer (its `hidden_states` argument)."""
+    return args[0] if args else kwargs["hidden_states"]
+
+
+class _Handles:
+    def __init__(self, hs):
+        self.hs = list(hs)
+
+    def remove(self):
+        for h in self.hs:
+            h.remove()
+        self.hs = []
+
+
+class MLPSiteHook(SiteHook):
+    """S1 edit of MLP neurons of decoder layer L: a forward pre-hook on layers[L].mlp.down_proj rewrites its input
+    m [B, S, f] as m' = m + (v - r(m)) W (W = one-hot rows in neuron space). The sink rule uses the residual stream
+    entering layer L (recorded by a pre-hook on the layer), with sink_thr = the threshold of layer L - 1's output.
+    start_layer = L - 1: the fast path may skip layers 0..L-1 but must run layer L itself."""
+
+    def __init__(self, W, reader, sink_thr, site, values, L: int):
+        super().__init__(W, reader, sink_thr, site, values)
+        if site != "S1":
+            raise ValueError("MLP-neuron edits are implemented for S1 (prompt tokens) only")
+        self.L = int(L)
+        self.start_layer = self.L - 1
+        self._in_norm = None
+
+    def attach(self, layers: nn.ModuleList):
+        lay = layers[self.L]
+        if not hasattr(lay, "mlp"):
+            raise RuntimeError(f"MLPSiteHook: layer {self.L} is skipped by the fast path (start layer too high)")
+
+        def rec(module, args, kwargs):
+            self._in_norm = torch.linalg.vector_norm(layer_input(args, kwargs).float(), dim=-1)
+        return _Handles([lay.register_forward_pre_hook(rec, with_kwargs=True),
+                         lay.mlp.down_proj.register_forward_pre_hook(self._pre)])
+
+    def _pre(self, module, args):
+        m = args[0]
+        b = self._b
+        if b is None:
+            raise RuntimeError("MLPSiteHook fired without set_batch()")
+        if m.shape[1] != b["S"]:
+            raise RuntimeError(f"MLPSiteHook: unexpected sequence length {m.shape[1]} (batch S={b['S']})")
+        m2 = m.clone()
+        self._apply(m, m2, b["pm"].to(m.device), PROMPT, b["ex"].to(m.device), b["pos"].to(m.device),
+                    norms=self._in_norm)
+        self.fired += 1
+        return (m2,) + tuple(args[1:])
+
+
+class HookGroup:
+    """Several site hooks fired in one forward pass (units at several layers). parts: [(L, hook)], where a hook with
+    an `attach` method attaches itself (MLP site) and any other hook is a forward hook on layers[L] (residual site)."""
+
+    def __init__(self, parts: list):
+        self.parts = list(parts)
+        self.start_layer = min(getattr(h, "start_layer", L) for L, h in self.parts)
+
+    def set_batch(self, *a, **kw):
+        for _, h in self.parts:
+            h.set_batch(*a, **kw)
+
+    def attach(self, layers: nn.ModuleList):
+        hs = []
+        for L, h in self.parts:
+            hs.append(h.attach(layers) if hasattr(h, "attach") else layers[L].register_forward_hook(h))
+        return _Handles(hs)
+
+    def rel_change(self) -> np.ndarray:
+        return np.mean([h.rel_change() for _, h in self.parts], axis=0)
+
+    @property
+    def n_edit(self) -> dict:
+        return {k: sum(h.n_edit[k] for _, h in self.parts) for k in (PROMPT, GEN)}
+
+
+def attach_any(layers: nn.ModuleList, L: int, hook):
+    """Attach a residual SiteHook at layer L, or a hook that knows its own sites (MLP site, HookGroup)."""
+    return hook.attach(layers) if hasattr(hook, "attach") else attach(layers, L, hook)
 
 
 # ----------------------------------------------------------------------------- role masks
@@ -219,6 +306,60 @@ class GradCapture:
             self.x[L] = h
             h.register_hook(lambda g, L=L: self.g.__setitem__(L, g))
             return output
+        return f
+
+    def remove(self):
+        for h in self._handles:
+            h.remove()
+
+
+class SiteGradCapture:
+    """dS/d(activation) at the outputs of layers `Ls` (residual site) and at the down_proj inputs of layers `mlp_Ls`
+    (MLP-neuron site), from one backward pass. Forward order inside a layer: its MLP neurons, then its output. The
+    earliest point is made a leaf that requires grad; every later point keeps its graph and records its gradient with
+    a tensor hook, so each gradient is the total derivative. With no MLP layers this is exactly GradCapture.
+    Also records, per MLP layer, the norm of the residual stream entering the layer (the MLP site's sink rule)."""
+
+    def __init__(self, layers: nn.ModuleList, Ls: list[int], mlp_Ls=()):
+        pts = [(L, 1) for L in Ls] + [(L, 0) for L in mlp_Ls]
+        self.first = min(pts)
+        self.Ls, self.mlp_Ls = sorted(Ls), sorted(mlp_Ls)
+        self.x, self.g = {}, {}                          # residual site
+        self.mx, self.mg, self.in_norm = {}, {}, {}      # MLP-neuron site
+        self._handles = [layers[L].register_forward_hook(self._mk_resid(L)) for L in self.Ls]
+        for L in self.mlp_Ls:
+            self._handles.append(layers[L].register_forward_pre_hook(self._mk_norm(L), with_kwargs=True))
+            self._handles.append(layers[L].mlp.down_proj.register_forward_pre_hook(self._mk_mlp(L)))
+
+    def _mk_resid(self, L):
+        def f(module, args, output):
+            h, rebuild = _split_output(output)
+            if (L, 1) == self.first:
+                h = h.detach().requires_grad_(True)
+                self.x[L] = h
+                h.register_hook(lambda g, L=L: self.g.__setitem__(L, g))
+                return rebuild(h)
+            self.x[L] = h
+            h.register_hook(lambda g, L=L: self.g.__setitem__(L, g))
+            return output
+        return f
+
+    def _mk_norm(self, L):
+        def f(module, args, kwargs):
+            self.in_norm[L] = torch.linalg.vector_norm(layer_input(args, kwargs).detach().float(), dim=-1)
+        return f
+
+    def _mk_mlp(self, L):
+        def f(module, args):
+            m = args[0]
+            if (L, 0) == self.first:
+                m = m.detach().requires_grad_(True)
+                self.mx[L] = m
+                m.register_hook(lambda g, L=L: self.mg.__setitem__(L, g))
+                return (m,) + tuple(args[1:])
+            self.mx[L] = m
+            m.register_hook(lambda g, L=L: self.mg.__setitem__(L, g))
+            return None
         return f
 
     def remove(self):

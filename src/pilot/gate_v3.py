@@ -279,7 +279,8 @@ def stage_gate(mc: MCtx) -> dict:
     toks = _fidelity_prompts(mc)
     X = _collect_x(mc, all_L, norms, toks)
     ce_clean = _ce(mc, toks)
-    measuring = cfg["phase"] == "smoke"
+    # the smoke test measures the input scaling; so does the post-freeze extension for a model new to it (D4)
+    measuring = cfg["phase"] == "smoke" or mc.model_id in (cfg.get("sae_input_norm_measure") or [])
     stored = (cfg.get("sae_input_norm") or {}).get(mc.model_id, {})
     for L in all_L:
         rec = {"files": {}}
