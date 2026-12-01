@@ -381,6 +381,11 @@ unchanged; v1 modes behave as before.
   score is a two-name log-prob difference at |logit| ~8 on gemma, which has logit soft-capping, and every prompt
   differed by 0-3 bf16 steps, median 0.09-0.125). A wrong prefix would give differences of whole nats. Results are
   unaffected: clean and ablated scores both use the cached prefix, so every comparison runs the same path.
+- **Extension check `mlp_explicit_identity`: real tokens only when filling the value table** (`src/pilot/extend_v3.py`,
+  2026-12-01). The first GB10 extension smoke failed it on all three models (max |dlogit| 0.5 gemma-2-2b, 0.25 Qwen,
+  0.75 gemma-2-9b) with the same bug as `identity_cached_activations` above: pad columns clamp to position 0 and race
+  the first real token's slot on CUDA. `mlp_identity` and `mlp_hook_vs_manual` (no table) were exact (0.0), so the
+  MLP hook itself is fine. Check-only bug: the ablation engine never builds this table.
 
 ## Verification status
 

@@ -326,7 +326,7 @@ def ext_checks(run) -> dict:
         table = torch.zeros(int(b.idx.max()) + 1, b.S + 1, len(ue), device=dev)
         Xm = cap["m"].float()[..., uet]
         for i, ex in enumerate(b.idx):
-            table[int(ex), pos[i]] = Xm[i]
+            table[int(ex), pos[i][pm[i]]] = Xm[i][pm[i]]   # real tokens only: pad slots clamp to pos 0 (CUDA write race)
         thr = mc.sink_thr_site(L, "mlp")
         hook = ST.MLPSiteHook(nb.directions(uet), nb.reader(uet), thr, "S1", ST.ExplicitValues(table), L)
         hook.set_batch(torch.as_tensor(b.idx, dtype=torch.long), pm, pos)
